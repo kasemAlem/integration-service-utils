@@ -8,7 +8,8 @@ across tenant namespaces and creates or merges `NudgeConfig` CRDs as part of
 
 | Requirement | Details |
 |---|---|
-| **NudgeConfig CRD** | Must be deployed (STONEINTG-1659/1660) |
+| **NudgeConfig CRD** | Must be deployed (STONEINTG-1659/1660) as `nudgeconfigs.konflux-ci.dev` |
+| **Version-aware schema** | STONEINTG-1835 (integration-service #1870) must be deployed: `spec.nudges[].from/to` are `{component, version}` objects. Migration refuses to run against the old string schema; `--rollback` does not care |
 | **build-service skip patch** | STONEINTG-1672 must be deployed before live migration |
 | **kubectl** | >= 1.24 |
 | **jq** | >= 1.6 |
@@ -92,12 +93,34 @@ For each namespace, the script:
 3. **Filters out** invalid entries:
    - Self-nudges (component nudges itself)
    - Dangling references (target component does not exist)
-   - Duplicate `(from, to)` pairs
+   - Duplicate `(from, to)` pairs (compared by component name)
 4. **Validates the DAG** — detects cycles using depth-first search
 5. **Checks cardinality** — max 4096 nudge entries per NudgeConfig
 6. **Creates or merges** the NudgeConfig:
    - If `nudge-config` does not exist → creates it
    - If `nudge-config` exists → merges new entries, preserving existing ones
+
+### NudgeConfig shape
+
+`build-nudges-ref` carries only component names (Application model), so every
+edge is written with an empty version, which integration-service matches on the
+component name alone:
+
+```yaml
+apiVersion: konflux-ci.dev/v1beta2
+kind: NudgeConfig
+spec:
+  nudges:
+    - from: { component: comp1, version: "" }
+      to:   { component: comp2, version: "" }
+      mode: immediate
+```
+
+The script reads the cluster schema with `kubectl explain` (no CRD RBAC needed)
+and exits 1 if `from` is still a string, is unrecognised, or cannot be read. An
+existing NudgeConfig that still holds string `from`/`to` entries is not merged
+into: remove it first. The legacy `appstudio.redhat.com` NudgeConfig group is
+neither read nor written.
 
 ### Merge Behavior
 
@@ -157,7 +180,7 @@ rules:
   - apiGroups: ["appstudio.redhat.com"]
     resources: ["components"]
     verbs: ["list"]
-  - apiGroups: ["appstudio.redhat.com"]
+  - apiGroups: ["konflux-ci.dev"]
     resources: ["nudgeconfigs"]
     verbs: ["get", "create", "update", "delete"]
   # Rollback only: list build PipelineRuns and clear the marker annotation.
@@ -279,7 +302,7 @@ As a last resort, or in a namespace where the script cannot run, delete the
 config manually and clear the markers yourself — but never stop at the delete:
 
 ```bash
-kubectl delete nudgeconfig nudge-config -n <namespace>
+kubectl delete nudgeconfigs.konflux-ci.dev nudge-config -n <namespace>
 kubectl annotate pipelinerun <name> \
   build.appstudio.openshift.io/component-nudge-processed- -n <namespace>
 ```
@@ -328,4 +351,5 @@ Migration Summary
 | STONEINTG-1659 | NudgeConfig CRD deployment |
 | STONEINTG-1660 | NudgeConfig CRD (related) |
 | STONEINTG-1672 | build-service skip patch (prerequisite) |
+| STONEINTG-1835 | Version-aware NudgeConfig `from`/`to` (prerequisite; this script emits `{component, version: ""}`) |
 | STONEINTG-1495 | Parent epic: component nudging in integration-service |

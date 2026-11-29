@@ -15,7 +15,18 @@
 set -euo pipefail
 
 readonly NUDGE_CONFIG_NAME="nudge-config"
-readonly NUDGE_CONFIG_API_VERSION="appstudio.redhat.com/v1beta2"
+# NudgeConfig lives in konflux-ci.dev (STONEINTG-1787). The legacy
+# appstudio.redhat.com NudgeConfig CRD is no longer shipped or reconciled.
+readonly NUDGE_CONFIG_API_VERSION="konflux-ci.dev/v1beta2"
+readonly NUDGE_CONFIG_RESOURCE="nudgeconfigs.konflux-ci.dev"
+readonly NUDGE_CONFIG_API_GROUP="konflux-ci.dev"
+
+# NudgeConfig spec.nudges[].from/to are {component, version} objects since
+# STONEINTG-1835. build-nudges-ref carries no version (Application model), so
+# every migrated edge uses version "". cv renders a from/to value as
+# "component" or "component/version"; it also accepts a legacy plain string.
+readonly JQ_DEFS='def cv: if type == "object" then (.component + (if ((.version // "") == "") then "" else "/" + .version end)) else . end;'
+
 readonly NUDGE_CONFIG_KIND="NudgeConfig"
 readonly MAX_NUDGES=4096
 readonly MAX_RETRIES=3
@@ -205,7 +216,7 @@ check_prerequisites() {
   # `set -o pipefail` — reporting the CRD as missing when it is present.
   local api_resources kubectl_err
   kubectl_err=$(mktemp)
-  if ! api_resources=$(kc api-resources --api-group=appstudio.redhat.com 2>"$kubectl_err"); then
+  if ! api_resources=$(kc api-resources --api-group="$NUDGE_CONFIG_API_GROUP" 2>"$kubectl_err"); then
     log_error "Failed to query API resources: $(cat "$kubectl_err")"
     rm -f "$kubectl_err"
     exit 1
@@ -216,10 +227,47 @@ check_prerequisites() {
     if $ROLLBACK; then
       log_warn "NudgeConfig CRD not found — requeueing annotated PipelineRuns anyway"
     else
-      log_error "NudgeConfig CRD not found — ensure STONEINTG-1659/1660 is deployed"
+      log_error "NudgeConfig CRD ($NUDGE_CONFIG_RESOURCE) not found — ensure STONEINTG-1659/1660 is deployed"
       exit 1
     fi
   fi
+
+  # Rollback only deletes by name, so it works with either schema.
+  $ROLLBACK || check_nudgeconfig_schema
+}
+
+# Refuse to run against a cluster whose NudgeConfig CRD still has the
+# pre-STONEINTG-1835 string from/to: every object this script writes would be
+# rejected (or, worse, accepted by a stale CRD and ignored by the controller).
+# `kubectl explain` reads the OpenAPI document, so it needs no CRD RBAC.
+check_nudgeconfig_schema() {
+  local explain_out explain_err
+  explain_err=$(mktemp)
+  if ! explain_out=$(kc explain nudgeconfig.spec.nudges.from \
+                       --api-version="$NUDGE_CONFIG_API_VERSION" 2>"$explain_err"); then
+    log_error "Cannot read the NudgeConfig schema: $(cat "$explain_err")"
+    rm -f "$explain_err"
+    exit 1
+  fi
+  rm -f "$explain_err"
+
+  if grep -q 'FIELD:.*<string>' <<<"$explain_out"; then
+    log_error "NudgeConfig $NUDGE_CONFIG_API_VERSION still has string from/to — the version-aware" \
+              "schema (STONEINTG-1835) is not deployed on this cluster; refusing to migrate"
+    exit 1
+  fi
+  # A CRD renders the object type as <Object>; some servers print the Go name.
+  if ! grep -qE 'FIELD:.*<(Object|ComponentVersion)>' <<<"$explain_out"; then
+    log_error "Unrecognised NudgeConfig from/to schema; expected an object:" \
+              "$(grep -m1 'FIELD:' <<<"$explain_out")"
+    exit 1
+  fi
+}
+
+# Succeeds when every from/to in the given nudges JSON is a {component,version}
+# object. A legacy string-shape config cannot be merged into safely.
+nudges_are_version_aware() {
+  echo "$1" | jq -e 'all(.[]; (.from | type) == "object" and (.to | type) == "object")' >/dev/null
 }
 
 # ---------------------------------------------------------------------------
@@ -276,8 +324,9 @@ build_nudge_config() {
     --arg ns "$namespace" \
     --argjson nudges "$nudges_json" \
     --arg migrated_at "$RUN_TS" \
+    --arg api_version "$NUDGE_CONFIG_API_VERSION" \
     '{
-      apiVersion: "appstudio.redhat.com/v1beta2",
+      apiVersion: $api_version,
       kind: "NudgeConfig",
       metadata: {
         name: "nudge-config",
@@ -304,9 +353,9 @@ merge_nudges() {
   jq -n \
     --argjson existing "$existing_json" \
     --argjson incoming "$incoming_json" \
-    '
-    ($existing | map("\(.from)->\(.to)")) as $keys |
-    ($incoming | map(select("\(.from)->\(.to)" | IN($keys[]) | not))) as $new |
+    "$JQ_DEFS"'
+    ($existing | map("\(.from | cv)->\(.to | cv)")) as $keys |
+    ($incoming | map(select("\(.from | cv)->\(.to | cv)" | IN($keys[]) | not))) as $new |
     { merged: ($existing + $new), added: ($new | length) }
     '
 }
@@ -319,8 +368,8 @@ detect_cycles() {
   local nudges_json=$1
 
   local result
-  result=$(echo "$nudges_json" | jq -r '
-    reduce .[] as $e ({}; .[$e.from] = ((.[$e.from] // []) + [$e.to])) |
+  result=$(echo "$nudges_json" | jq -r "$JQ_DEFS"'
+    reduce .[] as $e ({}; .[$e.from | cv] = ((.[$e.from | cv] // []) + [$e.to | cv])) |
     . as $adj |
     # DFS with iterative stack; state: 0=white 1=gray 2=black
     keys | reduce .[] as $start (
@@ -401,7 +450,7 @@ update_nudge_config() {
 
     local existing kubectl_err
     kubectl_err=$(mktemp)
-    if ! existing=$(kc get "nudgeconfigs.appstudio.redhat.com" \
+    if ! existing=$(kc get "$NUDGE_CONFIG_RESOURCE" \
                       "$NUDGE_CONFIG_NAME" -n "$namespace" -o json 2>"$kubectl_err"); then
       log_error "Failed to fetch NudgeConfig in $namespace (attempt $attempt): $(cat "$kubectl_err")"
       rm -f "$kubectl_err"
@@ -411,6 +460,11 @@ update_nudge_config() {
 
     local existing_nudges
     existing_nudges=$(echo "$existing" | jq '.spec.nudges // []')
+
+    if ! nudges_are_version_aware "$existing_nudges"; then
+      log_error "Existing NudgeConfig in $namespace has legacy string from/to entries — remove it first"
+      return 1
+    fi
 
     local merge_result
     merge_result=$(merge_nudges "$existing_nudges" "$incoming_json")
@@ -511,7 +565,7 @@ migrate_namespace() {
     .items[] |
     .metadata.name as $from |
     (.spec."build-nudges-ref" // [])[] |
-    { from: $from, to: . }
+    { from: { component: $from, version: "" }, to: { component: ., version: "" } }
   ]')
 
   local total_found
@@ -525,9 +579,9 @@ migrate_namespace() {
 
   # ---- filter ----
   local self_count dangling_count
-  self_count=$(echo "$raw_relationships" | jq '[.[] | select(.from == .to)] | length')
+  self_count=$(echo "$raw_relationships" | jq '[.[] | select(.from.component == .to.component)] | length')
   dangling_count=$(echo "$raw_relationships" | jq --argjson names "$existing_names" \
-    '[.[] | select(.from != .to) | select(.to | IN($names[]) | not)] | length')
+    '[.[] | select(.from.component != .to.component) | select(.to.component | IN($names[]) | not)] | length')
 
   if (( self_count > 0 )); then
     log_warn "Filtered $self_count self-nudge(s) in $namespace"
@@ -536,14 +590,14 @@ migrate_namespace() {
     while IFS= read -r line; do
       log_warn "Filtered dangling reference in $namespace: $line"
     done < <(echo "$raw_relationships" | jq -r --argjson names "$existing_names" \
-      '.[] | select(.from != .to) | select(.to | IN($names[]) | not) | "\(.from) → \(.to)"')
+      '.[] | select(.from.component != .to.component) | select(.to.component | IN($names[]) | not) | "\(.from.component) → \(.to.component)"')
   fi
 
   local filtered
   filtered=$(echo "$raw_relationships" | jq --argjson names "$existing_names" '
-    map(select(.from != .to)) |
-    map(select(.to | IN($names[]))) |
-    unique_by("\(.from)->\(.to)") |
+    map(select(.from.component != .to.component)) |
+    map(select(.to.component | IN($names[]))) |
+    unique_by("\(.from.component)->\(.to.component)") |
     map(. + { mode: "immediate" })
   ')
 
@@ -572,12 +626,18 @@ migrate_namespace() {
   # ---- create or merge ----
   local existing_nc nc_err
   nc_err=$(mktemp)
-  if existing_nc=$(kc get "nudgeconfigs.appstudio.redhat.com" \
+  if existing_nc=$(kc get "$NUDGE_CONFIG_RESOURCE" \
                      "$NUDGE_CONFIG_NAME" -n "$namespace" -o json 2>"$nc_err"); then
     rm -f "$nc_err"
     # NudgeConfig exists → merge
     local existing_nudges
     existing_nudges=$(echo "$existing_nc" | jq '.spec.nudges // []')
+
+    if ! nudges_are_version_aware "$existing_nudges"; then
+      log_error "Existing NudgeConfig in $namespace has legacy string from/to entries — remove it first"
+      SUMMARIES+=("$namespace|error|$total_found|0|Existing NudgeConfig has legacy string from/to")
+      return
+    fi
 
     local merge_result
     merge_result=$(merge_nudges "$existing_nudges" "$filtered")
@@ -592,10 +652,10 @@ migrate_namespace() {
 
     if $DRY_RUN; then
       log_dry "Would UPDATE NudgeConfig in $namespace ($added new entries):"
-      echo "$filtered" | jq -r --argjson existing "$existing_nudges" \
-        '($existing | map("\(.from)->\(.to)")) as $keys |
-         .[] | select("\(.from)->\(.to)" | IN($keys[]) | not) |
-         "  + \(.from) → \(.to)"'
+      echo "$filtered" | jq -r --argjson existing "$existing_nudges" "$JQ_DEFS"'
+        ($existing | map("\(.from | cv)->\(.to | cv)")) as $keys |
+         .[] | select("\(.from | cv)->\(.to | cv)" | IN($keys[]) | not) |
+         "  + \(.from | cv) → \(.to | cv)"'
       SUMMARIES+=("$namespace|dry-run:update|$total_found|$added|Would add $added entries")
       return
     fi
@@ -623,7 +683,7 @@ migrate_namespace() {
     # NudgeConfig does not exist → create
     if $DRY_RUN; then
       log_dry "Would CREATE NudgeConfig in $namespace with $nudge_count entries:"
-      echo "$filtered" | jq -r '.[] | "  + \(.from) → \(.to)"'
+      echo "$filtered" | jq -r "$JQ_DEFS"'.[] | "  + \(.from | cv) → \(.to | cv)"'
       SUMMARIES+=("$namespace|dry-run:create|$total_found|$nudge_count|Would create with $nudge_count entries")
       return
     fi
@@ -781,7 +841,7 @@ rollback_namespace() {
   # ---- read NudgeConfig ----
   local config_json="" config_err nc_exists=true
   config_err=$(mktemp)
-  if ! config_json=$(kc get nudgeconfigs.appstudio.redhat.com \
+  if ! config_json=$(kc get "$NUDGE_CONFIG_RESOURCE" \
                        "$NUDGE_CONFIG_NAME" -n "$namespace" -o json 2>"$config_err"); then
     local err_msg
     err_msg=$(cat "$config_err")
@@ -939,7 +999,7 @@ rollback_namespace() {
   if $nc_exists; then
     local fresh_json fresh_err fresh_rv
     fresh_err=$(mktemp)
-    if ! fresh_json=$(kc get nudgeconfigs.appstudio.redhat.com \
+    if ! fresh_json=$(kc get "$NUDGE_CONFIG_RESOURCE" \
                         "$NUDGE_CONFIG_NAME" -n "$namespace" -o json 2>"$fresh_err"); then
       local fresh_msg
       fresh_msg=$(cat "$fresh_err")
@@ -994,7 +1054,7 @@ rollback_namespace() {
   if $nc_exists; then
     local del_err
     del_err=$(mktemp)
-    if ! kc delete nudgeconfigs.appstudio.redhat.com "$NUDGE_CONFIG_NAME" \
+    if ! kc delete "$NUDGE_CONFIG_RESOURCE" "$NUDGE_CONFIG_NAME" \
          -n "$namespace" --ignore-not-found --timeout=30s >/dev/null 2>"$del_err"; then
       local del_msg
       del_msg=$(cat "$del_err")

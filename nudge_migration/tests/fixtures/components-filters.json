@@ -1,0 +1,6 @@
+{
+  "items": [
+    { "metadata": { "name": "comp1" }, "spec": { "build-nudges-ref": ["comp2", "comp2", "comp1", "ghost"] } },
+    { "metadata": { "name": "comp2" } }
+  ]
+}
