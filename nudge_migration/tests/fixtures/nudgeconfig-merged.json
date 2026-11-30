@@ -1,5 +1,5 @@
 {
-  "apiVersion": "appstudio.redhat.com/v1beta2",
+  "apiVersion": "konflux-ci.dev/v1beta2",
   "kind": "NudgeConfig",
   "metadata": {
     "name": "nudge-config",
@@ -17,8 +17,8 @@
   },
   "spec": {
     "nudges": [
-      { "from": "comp1", "to": "comp2", "mode": "immediate" },
-      { "from": "comp2", "to": "comp3", "mode": "immediate" }
+      { "from": { "component": "comp1", "version": "" }, "to": { "component": "comp2", "version": "" }, "mode": "immediate" },
+      { "from": { "component": "comp2", "version": "" }, "to": { "component": "comp3", "version": "" }, "mode": "immediate" }
     ]
   }
 }

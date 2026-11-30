@@ -383,6 +383,117 @@ assert_file_contains_json "$written" '.metadata.annotations["nudging.konflux-ci.
 assert_file_contains_json "$written" '.spec.nudges | length' "2" "added the new edge"
 
 # ---------------------------------------------------------------------------
+# 9. Version-aware NudgeConfig shape (STONEINTG-1835)
+# ---------------------------------------------------------------------------
+begin_case "created config uses {component, version} objects"
+use_config none
+EXTRA_ENV=(MOCK_NC_NOT_FOUND=true)
+run_script tenant-a
+assert_rc 0
+written="$FIXTURE_DIR/last-written.json"
+assert_file_contains_json "$written" '.apiVersion' "konflux-ci.dev/v1beta2" "wrote the konflux-ci.dev apiVersion"
+assert_file_contains_json "$written" '.spec.nudges[0].from | type' "object" "from is an object"
+assert_file_contains_json "$written" '.spec.nudges[0].from.component' "comp1" "from.component"
+assert_file_contains_json "$written" '.spec.nudges[0].from.version' "" "from.version is empty (Application model)"
+assert_file_contains_json "$written" '.spec.nudges[0].to.component' "comp2" "to.component"
+assert_file_contains_json "$written" '.spec.nudges[0].to.version' "" "to.version is empty (Application model)"
+assert_file_contains_json "$written" '.spec.nudges[0].mode' "immediate" "mode stays immediate"
+if grep -q 'nudgeconfigs.konflux-ci.dev' "$CASE_DIR/calls.log" && ! grep -q 'nudgeconfigs.appstudio.redhat.com' "$CASE_DIR/calls.log"; then
+  pass "only talks to nudgeconfigs.konflux-ci.dev"
+else
+  fail "only talks to nudgeconfigs.konflux-ci.dev"
+fi
+
+begin_case "dry-run prints readable component names"
+use_config none
+EXTRA_ENV=(MOCK_NC_NOT_FOUND=true)
+run_script --dry-run tenant-a
+assert_rc 0
+assert_no_writes
+assert_output "prints plain names, not JSON" "+ comp1 → comp2"
+refute_output "does not leak raw JSON objects" '"component"'
+
+begin_case "self-nudges, dangling refs and duplicates are filtered"
+use_config none
+use_components components-filters.json
+EXTRA_ENV=(MOCK_NC_NOT_FOUND=true)
+run_script tenant-a
+assert_rc 0
+written="$FIXTURE_DIR/last-written.json"
+assert_file_contains_json "$written" '.spec.nudges | length' "1" "kept exactly one edge"
+assert_file_contains_json "$written" '.spec.nudges[0].to.component' "comp2" "kept comp1 → comp2"
+assert_output "reports the self-nudge" "Filtered 1 self-nudge"
+assert_output "reports the dangling ref" "comp1 → ghost"
+
+begin_case "cycle between components is rejected"
+use_config none
+use_components components-cycle.json
+EXTRA_ENV=(MOCK_NC_NOT_FOUND=true)
+run_script tenant-a
+assert_no_writes
+assert_output "reports the cycle" "Cycle detected"
+
+begin_case "merge dedupes against existing object-shaped entries"
+use_config created
+run_script tenant-a
+assert_rc 0
+assert_output "nothing new to add" "All entries already present"
+assert_no_writes
+
+begin_case "pre-STONEINTG-1835 string schema is refused"
+use_config none
+EXTRA_ENV=(MOCK_NC_NOT_FOUND=true MOCK_SCHEMA=string)
+run_script tenant-a
+assert_rc 1
+assert_no_writes
+assert_output "names the stale schema" "still has string from/to"
+
+begin_case "schema printed with the Go type name is accepted"
+use_config none
+EXTRA_ENV=(MOCK_NC_NOT_FOUND=true MOCK_SCHEMA=goname)
+run_script tenant-a
+assert_rc 0
+
+begin_case "unrecognised schema is refused"
+use_config none
+EXTRA_ENV=(MOCK_NC_NOT_FOUND=true MOCK_SCHEMA=unknown)
+run_script tenant-a
+assert_rc 1
+assert_no_writes
+assert_output "names the unexpected schema" "Unrecognised NudgeConfig from/to schema"
+
+begin_case "unreadable schema fails closed"
+use_config none
+EXTRA_ENV=(MOCK_NC_NOT_FOUND=true MOCK_SCHEMA=fail)
+run_script tenant-a
+assert_rc 1
+assert_no_writes
+assert_output "explains it could not read the schema" "Cannot read the NudgeConfig schema"
+
+begin_case "dry-run is refused on the stale schema too"
+use_config none
+EXTRA_ENV=(MOCK_NC_NOT_FOUND=true MOCK_SCHEMA=string)
+run_script --dry-run tenant-a
+assert_rc 1
+assert_output "names the stale schema" "still has string from/to"
+
+begin_case "existing string-shape config is not merged into"
+use_config string-shape
+use_components components-new-edge.json
+run_script tenant-a
+assert_no_writes
+assert_output "tells the operator to remove it first" "legacy string from/to entries"
+
+begin_case "rollback ignores the schema shape"
+use_config created
+EXTRA_ENV=(MOCK_SCHEMA=string)
+run_script --rollback --backup-dir "$BACKUP_DIR" tenant-a
+assert_rc 0
+assert_call_count "deleted the NudgeConfig" 1 delete
+assert_call_count "never needed to explain the schema" 0 explain
+assert_output "deletes konflux-ci.dev/nudgeconfigs" "rolled-back"
+
+# ---------------------------------------------------------------------------
 # Report
 # ---------------------------------------------------------------------------
 echo ""

@@ -16,6 +16,9 @@
 #   MOCK_FIXTURE_DIR           required
 #   MOCK_CALL_LOG              file receiving the call log (default: /dev/null)
 #   MOCK_NO_CRD=true           api-resources omits nudgeconfigs
+#   MOCK_SCHEMA=aware|goname|string|unknown|fail
+#                              what `explain` reports for nudges[].from
+#                              (default aware = <Object>, as a real CRD prints it)
 #   MOCK_NC_NOT_FOUND=true     nudgeconfig get returns NotFound
 #   MOCK_DELETE_EXIT=N         nudgeconfig delete exits N
 #   MOCK_ANNOTATE_FAIL_NAMES   comma-separated PLR names whose annotate fails
@@ -67,8 +70,18 @@ case "$verb" in
       printf 'NAME SHORTNAMES APIVERSION NAMESPACED KIND\n'
     else
       printf 'NAME SHORTNAMES APIVERSION NAMESPACED KIND\n'
-      printf 'nudgeconfigs nc appstudio.redhat.com/v1beta2 true NudgeConfig\n'
+      printf 'nudgeconfigs nc konflux-ci.dev/v1beta2 true NudgeConfig\n'
     fi
+    ;;
+
+  explain)
+    case "${MOCK_SCHEMA:-aware}" in
+      aware)   printf 'GROUP:      konflux-ci.dev\nKIND:       NudgeConfig\nVERSION:    v1beta2\n\nFIELD: from <Object>\n' ;;
+      goname)  printf 'GROUP:      konflux-ci.dev\nKIND:       NudgeConfig\nVERSION:    v1beta2\n\nFIELD: from <ComponentVersion>\n' ;;
+      string)  printf 'GROUP:      konflux-ci.dev\nKIND:       NudgeConfig\nVERSION:    v1beta2\n\nFIELD: from <string>\n' ;;
+      unknown) printf 'GROUP:      konflux-ci.dev\nKIND:       NudgeConfig\nVERSION:    v1beta2\n\nFIELD: from <integer>\n' ;;
+      fail)    echo 'error: field "nudges" does not exist' >&2; exit 1 ;;
+    esac
     ;;
 
   get)
@@ -82,7 +95,7 @@ case "$verb" in
         ;;
       nudgeconfigs*|nudgeconfig)
         if [[ "${MOCK_NC_NOT_FOUND:-false}" == "true" ]]; then
-          echo 'Error from server (NotFound): nudgeconfigs.appstudio.redhat.com "nudge-config" not found' >&2
+          echo 'Error from server (NotFound): nudgeconfigs.konflux-ci.dev "nudge-config" not found' >&2
           exit 1
         fi
         fixture nudgeconfig.json
