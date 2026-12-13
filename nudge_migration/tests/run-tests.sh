@@ -546,6 +546,22 @@ written="$FIXTURE_DIR/last-written.json"
 assert_file_contains_json "$written" '.spec.nudges | length' "1" "wrote the legacy relationship"
 assert_file_contains_json "$written" '.spec.nudges[0].from.component' "comp3" "from is the legacy from"
 
+begin_case "oversized edge list does not hit the argv limit"
+use_config none
+EXTRA_ENV=(MOCK_NC_NOT_FOUND=true)
+# A 1500-component chain (1499 edges, ~155 KiB of JSON): passing it through
+# --argjson used to fail with "Argument list too long" at the ~128 KiB
+# per-argument kernel limit (seen live on rhoai-tenant, 708 edges).
+jq -cn '{apiVersion:"appstudio.redhat.com/v1beta1",kind:"ComponentList",items:[
+  range(1;1501) as $i |
+  {metadata:{name:("big-"+($i|tostring)),namespace:"tenant-a"},
+   spec:(if $i < 1500 then {"build-nudges-ref":[("big-"+($i+1|tostring))]} else {} end)}
+]}' > "$FIXTURE_DIR/components.json"
+run_script --dry-run tenant-a
+assert_rc 0
+assert_no_writes
+assert_output "would create the big edge list" "Would CREATE NudgeConfig in tenant-a with 1499 entries"
+
 begin_case "rollback ignores the schema shape"
 use_config created
 EXTRA_ENV=(MOCK_SCHEMA=string)

@@ -374,12 +374,13 @@ build_nudge_config() {
   local namespace=$1
   local nudges_json=$2
 
-  jq -n \
-    --arg ns "$namespace" \
-    --argjson nudges "$nudges_json" \
+  # Large nudge lists are passed as file inputs, never --argjson: an argv
+  # string over ~128 KiB (MAX_ARG_STRLEN) fails with "Argument list too long".
+  jq --arg ns "$namespace" \
     --arg migrated_at "$RUN_TS" \
     --arg api_version "$NUDGE_CONFIG_API_VERSION" \
-    '{
+    -s '.[0] as $nudges |
+    {
       apiVersion: $api_version,
       kind: "NudgeConfig",
       metadata: {
@@ -393,7 +394,7 @@ build_nudge_config() {
         }
       },
       spec: { nudges: $nudges }
-    }'
+    }' <(printf '%s' "$nudges_json")
 }
 
 # ---------------------------------------------------------------------------
@@ -404,14 +405,13 @@ merge_nudges() {
   local existing_json=$1
   local incoming_json=$2
 
-  jq -n \
-    --argjson existing "$existing_json" \
-    --argjson incoming "$incoming_json" \
+  jq -s \
     "$JQ_DEFS"'
+    .[0] as $existing | .[1] as $incoming |
     ($existing | map("\(.from | cv)->\(.to | cv)")) as $keys |
     ($incoming | map(select("\(.from | cv)->\(.to | cv)" | IN($keys[]) | not))) as $new |
     { merged: ($existing + $new), added: ($new | length) }
-    '
+    ' <(printf '%s' "$existing_json") <(printf '%s' "$incoming_json")
 }
 
 # ---------------------------------------------------------------------------
@@ -548,10 +548,10 @@ update_nudge_config() {
     fi
 
     local updated
-    updated=$(echo "$existing" | jq \
-      --argjson nudges "$merged" \
+    updated=$(jq -s \
       --arg migrated_at "$RUN_TS" \
       '
+      .[1] as $nudges | .[0] |
       .spec.nudges = $nudges |
       (.metadata.annotations // {}) as $a |
       .metadata.labels = ((.metadata.labels // {}) + {"nudging.konflux-ci.dev/owner": "build-service"}) |
@@ -562,7 +562,7 @@ update_nudge_config() {
         "nudging.konflux-ci.dev/migrated-action":
           (if $a["nudging.konflux-ci.dev/migrated-action"] == "created" then "created" else "merged" end)
       })
-      ')
+      ' <(printf '%s' "$existing") <(printf '%s' "$merged"))
 
     local output
     if output=$(echo "$updated" | kc replace -f - 2>&1); then
@@ -647,8 +647,9 @@ migrate_namespace() {
   # ---- filter ----
   local self_count dangling_count
   self_count=$(echo "$raw_relationships" | jq '[.[] | select(.from.component == .to.component)] | length')
-  dangling_count=$(echo "$raw_relationships" | jq --argjson names "$existing_names" \
-    '[.[] | select(.from.component != .to.component) | select(.to.component | IN($names[]) | not)] | length')
+  dangling_count=$(jq -s '.[1] as $names | .[0] |
+    [.[] | select(.from.component != .to.component) | select(.to.component | IN($names[]) | not)] | length' \
+    <(printf '%s' "$raw_relationships") <(printf '%s' "$existing_names"))
 
   if (( self_count > 0 )); then
     log_warn "Filtered $self_count self-nudge(s) in $namespace"
@@ -656,17 +657,18 @@ migrate_namespace() {
   if (( dangling_count > 0 )); then
     while IFS= read -r line; do
       log_warn "Filtered dangling reference in $namespace: $line"
-    done < <(echo "$raw_relationships" | jq -r --argjson names "$existing_names" \
-      '.[] | select(.from.component != .to.component) | select(.to.component | IN($names[]) | not) | "\(.from.component) → \(.to.component)"')
+    done < <(jq -sr '.[1] as $names | .[0][] |
+      select(.from.component != .to.component) | select(.to.component | IN($names[]) | not) | "\(.from.component) → \(.to.component)"' \
+      <(printf '%s' "$raw_relationships") <(printf '%s' "$existing_names"))
   fi
 
   local filtered
-  filtered=$(echo "$raw_relationships" | jq --argjson names "$existing_names" '
+  filtered=$(jq -s '.[1] as $names | .[0] |
     map(select(.from.component != .to.component)) |
     map(select(.to.component | IN($names[]))) |
     unique_by("\(.from.component)->\(.to.component)") |
     map(. + { mode: "immediate" })
-  ')
+  ' <(printf '%s' "$raw_relationships") <(printf '%s' "$existing_names"))
 
   # Legacy entries go first so their mode wins over the immediate default.
   local incoming
@@ -725,10 +727,11 @@ migrate_namespace() {
       fi
       if [[ "$added" -gt 0 ]]; then
         log_dry "Would UPDATE NudgeConfig in $namespace ($added new entries):"
-        echo "$incoming" | jq -r --argjson existing "$normalized" "$JQ_DEFS"'
+        jq -sr "$JQ_DEFS"'
+          .[1] as $existing |
           ($existing | map("\(.from | cv)->\(.to | cv)")) as $keys |
-           .[] | select("\(.from | cv)->\(.to | cv)" | IN($keys[]) | not) |
-           "  + \(.from | cv) → \(.to | cv)"'
+           .[0][] | select("\(.from | cv)->\(.to | cv)" | IN($keys[]) | not) |
+           "  + \(.from | cv) → \(.to | cv)"' <(printf '%s' "$incoming") <(printf '%s' "$normalized")
       fi
       SUMMARIES+=("$namespace|dry-run:update|$total_found|$added|Would convert $legacy_entries and add $added entries")
       return
@@ -841,12 +844,13 @@ rollback_warn_missing_refs() {
   fi
 
   local missing
-  missing=$(echo "$comps_json" | jq -r --argjson wanted "$components_json" '
+  missing=$(jq -sr '.[1] as $wanted | .[0] |
     [ .items[]
       | .metadata.name as $n
       | select(((.spec["build-nudges-ref"] // []) | length) == 0)
       | select($wanted | index($n))
-      | $n ] | unique | .[]' 2>/dev/null || true)
+      | $n ] | unique | .[]' \
+    <(printf '%s' "$comps_json") <(printf '%s' "$components_json") 2>/dev/null || true)
 
   if [[ -n "$missing" ]]; then
     log_warn "$namespace: these components have no build-nudges-ref, so requeueing" \
